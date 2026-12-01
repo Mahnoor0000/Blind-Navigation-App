@@ -1,15 +1,9 @@
 """
-pipeline.py - the whole FYP pipeline behind two functions, no camera/UI code.
+Detection + captioning pipeline used by the server.
 
-    from pipeline import NavPipeline
-    nav = NavPipeline()
-    nav.detect(frame_bgr)   -> {"speak": "stairs ahead" | None, "objects": [...], "ms": 210}
-    nav.caption(frame_bgr)  -> {"caption": "a hallway with a door ahead", "ms": 4100}
+detect(frame)  -> objects found by YOLO and the hazard sentence to speak (or None)
+caption(frame) -> BLIP scene caption
 
-Run directly to test with the laptop webcam:
-    python pipeline.py            (press q to quit)
-
-Put this file in FYP1/ (next to models/).
 """
 import re
 import threading
@@ -22,18 +16,27 @@ from PIL import Image
 from transformers import BlipForConditionalGeneration, BlipProcessor
 from ultralytics import YOLO
 
-# ---------------- config ----------------
-YOLO_PATH = "models/yolo_26n_clean.pt"   # clean 21-class YOLO26n (run9)
-BLIP_PATH = "models/blip_nav_v3"         # BLIP + VizWiz + Qwen
+YOLO_PATH = "models/yolo_26n_clean.pt"   # 21-class YOLO26n (run9)
+BLIP_PATH = "models/blip_nav_v3"         # BLIP fine-tuned on VizWiz + Qwen captions
 CONF = 0.40
 IMGSZ = 640
 
-COOLDOWN_S = 4.0       # don't repeat the same (label, direction) within this many seconds
-MAX_ANNOUNCE = 2       # at most this many hazards in one sentence
-MIN_AREA_FRAC = 0.01   # ignore tiny (far away) boxes: < 1% of the frame
+# Class-agnostic NMS: without it the model often returns a person box and a dog box
+# on the same body.
+AGNOSTIC_NMS = True
 
-# Higher = more urgent. Classes not listed here are never spoken
-# (shelf, fire_extinguisher, etc. are detected but stay silent).
+# Dog/animal gave confident false positives on people in testing, so they need more confidence.
+CLASS_CONF = {"dog": 0.60, "animal": 0.60}
+
+# The model labels people close to the camera as "dog". A real dog rarely covers this
+# much of the frame at chest height, so large dog/animal boxes are treated as person.
+CLOSE_ANIMAL_AS_PERSON = 0.12
+
+COOLDOWN_S = 4.0       # same object in the same direction is not repeated within this time
+MAX_ANNOUNCE = 2       # keep warnings short: at most two objects per sentence
+MIN_AREA_FRAC = 0.01   # boxes smaller than this are far away, not worth announcing
+
+# Speaking priority. Classes missing from this table are detected but never spoken.
 PRIORITY = {
     "stairs": 10, "pothole": 10, "vehicle": 9, "obstacle": 8, "traffic_cone": 8,
     "pole": 7, "person": 6, "animal": 6, "dog": 6, "bench": 5, "chair": 5,
@@ -41,10 +44,12 @@ PRIORITY = {
     "stop_sign": 3, "elevator": 3, "fire_hydrant": 3,
 }
 
+# Decoding settings chosen from the caption sweep on the 31 test photos.
 BLIP_KWARGS = dict(num_beams=3, max_length=45, no_repeat_ngram_size=3, repetition_penalty=1.3)
 
 
 def _direction(x_center: float, width: int) -> str:
+    # Frame split into thirds.
     f = x_center / width
     if f < 0.33:
         return "on your left"
@@ -55,7 +60,7 @@ def _direction(x_center: float, width: int) -> str:
 
 def _clean_caption(text: str) -> str:
     text = text.strip()
-    text = re.sub(r"\b(\w+)( \1\b)+", r"\1", text)   # "a a door" -> "a door"
+    text = re.sub(r"\b(\w+)( \1\b)+", r"\1", text)   # BLIP sometimes repeats a word
     return text[:1].upper() + text[1:] if text else text
 
 
@@ -65,35 +70,43 @@ class NavPipeline:
         self.device = "cuda" if torch.cuda.is_available() else "cpu"
 
         self.yolo = YOLO(yolo_path)
-        self.yolo(np.zeros((IMGSZ, IMGSZ, 3), np.uint8), imgsz=IMGSZ, verbose=False)  # warm-up
+        # First inference is slow, so run one on a blank image at startup.
+        self.yolo(np.zeros((IMGSZ, IMGSZ, 3), np.uint8), imgsz=IMGSZ, verbose=False)
 
         self.blip = self.proc = None
         if load_caption:
             self.proc = BlipProcessor.from_pretrained(blip_path)
             self.blip = BlipForConditionalGeneration.from_pretrained(blip_path).to(self.device).eval()
 
-        # separate locks: a slow caption must never block hazard detection
+        # Separate locks so a 4-5 s caption doesn't hold up detection requests.
         self._yolo_lock = threading.Lock()
         self._blip_lock = threading.Lock()
-        self._last_spoken: dict[tuple[str, str], float] = {}
+        self._last_spoken: dict[tuple[str, str], float] = {}   # (label, direction) -> time
         print(f"[pipeline] models loaded on {self.device} in {time.perf_counter() - t0:.1f}s")
 
-    # ---------- fast path ----------
     def detect(self, frame_bgr: np.ndarray) -> dict:
         t0 = time.perf_counter()
         h, w = frame_bgr.shape[:2]
         with self._yolo_lock:
-            r = self.yolo(frame_bgr, conf=CONF, imgsz=IMGSZ, verbose=False)[0]
+            r = self.yolo(frame_bgr, conf=CONF, imgsz=IMGSZ,
+                          agnostic_nms=AGNOSTIC_NMS, verbose=False)[0]
 
         objects = []
         for (x1, y1, x2, y2), c, k in zip(r.boxes.xyxy.tolist(),
                                           r.boxes.conf.tolist(),
                                           r.boxes.cls.tolist()):
+            label = r.names[int(k)]
+            if c < CLASS_CONF.get(label, CONF):
+                continue
+            # Box area as a fraction of the frame; used as a rough "how close" measure.
+            area = (x2 - x1) * (y2 - y1) / (w * h)
+            if label in ("dog", "animal") and area > CLOSE_ANIMAL_AS_PERSON:
+                label = "person"
             objects.append({
-                "label": r.names[int(k)],
+                "label": label,
                 "conf": round(c, 3),
                 "dir": _direction((x1 + x2) / 2, w),
-                "area": round((x2 - x1) * (y2 - y1) / (w * h), 4),
+                "area": round(area, 4),
                 "box": [round(x1), round(y1), round(x2), round(y2)],
             })
 
@@ -105,9 +118,10 @@ class NavPipeline:
 
     def _hazard_sentence(self, objects: list) -> str | None:
         now = time.time()
+        # Most urgent class first; for the same class, the bigger (closer) box first.
         candidates = sorted(
             (o for o in objects if o["label"] in PRIORITY and o["area"] >= MIN_AREA_FRAC),
-            key=lambda o: (PRIORITY[o["label"]], o["area"]),   # most urgent, then closest
+            key=lambda o: (PRIORITY[o["label"]], o["area"]),
             reverse=True,
         )
         phrases, seen = [], set()
@@ -122,12 +136,11 @@ class NavPipeline:
                 break
         return ", ".join(phrases) if phrases else None
 
-    # ---------- slow path ----------
     def caption(self, frame_bgr: np.ndarray) -> dict:
         if self.blip is None:
             raise RuntimeError("caption model not loaded (load_caption=False)")
         t0 = time.perf_counter()
-        img = Image.fromarray(cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB))
+        img = Image.fromarray(cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB))   # BLIP expects RGB
         with self._blip_lock, torch.no_grad():
             inputs = self.proc(images=img, return_tensors="pt").to(self.device)
             out = self.blip.generate(**inputs, **BLIP_KWARGS)
@@ -135,12 +148,12 @@ class NavPipeline:
         return {"caption": _clean_caption(text), "ms": round((time.perf_counter() - t0) * 1000)}
 
 
-# ---------------- webcam test ----------------
+# Webcam test. Captioning blocks the loop here; the server runs it separately.
 if __name__ == "__main__":
     nav = NavPipeline()
     cam = cv2.VideoCapture(0)
     last_caption = 0.0
-    show_window = True   # switched off automatically if OpenCV has no GUI support
+    show_window = True   # headless OpenCV has no imshow, so this gets turned off
     print("[pipeline] running - press q in the video window (or Ctrl+C) to quit")
 
     try:
@@ -154,10 +167,12 @@ if __name__ == "__main__":
             if d["speak"]:
                 print(f"HAZARD ({d['ms']} ms): {d['speak']}")
             else:
-                print(f"  detect {d['ms']} ms, {len(d['objects'])} objects")
+                seen = ", ".join(f"{o['label']} {o['conf']:.2f} (area {o['area']:.2f})"
+                                 for o in d["objects"])
+                print(f"  detect {d['ms']} ms: {seen or '-'}")
 
             if time.time() - last_caption > 5:
-                c = nav.caption(frame)   # blocks here; in the server it runs separately
+                c = nav.caption(frame)
                 print(f"CAPTION ({c['ms']} ms): {c['caption']}")
                 last_caption = time.time()
 
