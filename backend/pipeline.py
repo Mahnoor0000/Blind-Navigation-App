@@ -4,10 +4,12 @@ Detection + captioning pipeline used by the server.
 detect(frame)  -> objects found by YOLO and the hazard sentence to speak (or None)
 caption(frame) -> BLIP scene caption
 
+Run this file directly to test it on the laptop webcam.
 """
 import re
 import threading
 import time
+from pathlib import Path
 
 import cv2
 import numpy as np
@@ -16,8 +18,10 @@ from PIL import Image
 from transformers import BlipForConditionalGeneration, BlipProcessor
 from ultralytics import YOLO
 
-YOLO_PATH = "models/yolo_26n_clean.pt"   # 21-class YOLO26n (run9)
-BLIP_PATH = "models/blip_nav_v3"         # BLIP fine-tuned on VizWiz + Qwen captions
+# models/ is in the project root, one level above backend/
+MODELS_DIR = Path(__file__).resolve().parent.parent / "models"
+YOLO_PATH = str(MODELS_DIR / "yolo_26n_clean.pt")   # 21-class YOLO26n (run9)
+BLIP_PATH = str(MODELS_DIR / "blip_nav_v3")         # BLIP fine-tuned on VizWiz + Qwen captions
 CONF = 0.40
 IMGSZ = 640
 
