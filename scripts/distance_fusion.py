@@ -1,3 +1,4 @@
+
 import math
 import numpy as np
 
@@ -7,6 +8,9 @@ KNOWN_HEIGHT_M = {
     "stop_sign": 2.1, "traffic_light": 3.0, "chair": 0.9, "table": 0.75, "bin": 0.9,
     "fire_extinguisher": 0.55, "elevator": 2.1, "dog": 0.55, "pole": None,  # pole often cut off
 }
+GROUND_MAX_M = 15.0   # ground-contact cue is discarded beyond this
+# Furniture is often hidden behind tables/other chairs (box too short) -> weaker pinhole weight
+LOW_PINHOLE_TRUST = {"chair", "table", "bin", "dog"}
 # Classes that touch the ground (ground-contact cue valid). Signs/lights hang, so excluded.
 GROUND_CLASSES = {
     "person", "vehicle", "chair", "table", "bin", "door", "obstacle", "traffic_cone", "fire_hydrant",
@@ -38,14 +42,18 @@ class DistanceEstimator:
         dy = y2 - self.horizon
         if dy <= 5:                                         # at/above horizon -> unreliable
             return None
-        return self.f * self.cam_h / dy
+        d = self.f * self.cam_h / dy
+        # near the horizon a few pixels of tilt/box error = metres of error -> only trust it close up
+        return d if d <= GROUND_MAX_M else None
 
     def pinhole(self, cls, box):
         H = KNOWN_HEIGHT_M.get(cls)
         x1, y1, x2, y2 = box
         if not H or y1 <= 2 or y2 >= self.h - 2:           # truncated box -> height wrong
             return None
-        bh = y2 - y1
+        bh, bw = y2 - y1, x2 - x1
+        if cls == "person" and bh < 1.8 * bw:               # sitting / occluded -> not full height
+            return None
         return self.f * H / bh if bh > 8 else None
 
     @staticmethod
@@ -71,12 +79,17 @@ class DistanceEstimator:
     def estimate(self, cls, box, depth_map=None, track_id=None):
         cues = {
             "ground": (self.ground_contact(cls, box), 1.0),
-            "pinhole": (self.pinhole(cls, box), 0.8),
+            "pinhole": (self.pinhole(cls, box), 0.4 if cls in LOW_PINHOLE_TRUST else 0.8),
             "depth": (self.depth_cue(box, depth_map), 1.2),
         }
-        vals = [(v, w) for v, w in cues.values() if v is not None and 0.2 < v < 60]
+        vals = [(v, w) for v, w in cues.values() if v is not None and 0.2 < v < 150]
+        depth_v = cues["depth"][0] if cues["depth"][0] and 0.2 < cues["depth"][0] < 150 else None
         if not vals:
             d = None
+        elif len(vals) == 2 and max(v for v, _ in vals) / min(v for v, _ in vals) > 2:
+            # two cues that disagree by >2x: a weighted median would just pick the heavier one.
+            # trust the depth map if it is one of them, otherwise report the nearer (safer) value
+            d = depth_v if depth_v else min(v for v, _ in vals)
         else:
             vals.sort()
             half, acc = sum(w for _, w in vals) / 2, 0.0

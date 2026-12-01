@@ -1,3 +1,4 @@
+
 import argparse
 import math
 import time
@@ -59,6 +60,41 @@ class MoGe2:
             fx /= rgb.shape[1]
         hfov = math.degrees(2 * math.atan(0.5 / fx))               # MoGe's estimate of camera FOV
         return depth, hfov
+
+
+class DepthPro2Small:
+    """Apple Depth Pro 2 (S, 24M) + its focal-length estimator. Metric depth in metres.
+    Runs at the input's native size; max_side downsizes big photos for CPU speed (the focal
+    length is estimated on the resized image, so metres stay consistent)."""
+
+    def __init__(self, device, max_side=None):
+        import torch
+        from depth_pro_2 import create_model_and_transforms
+        self.torch, self.max_side = torch, max_side
+        self.model, self.transform = create_model_and_transforms("depthpro2-s", device=device)
+
+    def __call__(self, rgb):
+        h, w = rgb.shape[:2]
+        img = rgb
+        if self.max_side and max(h, w) > self.max_side:
+            s = self.max_side / max(h, w)
+            img = cv2.resize(rgb, (round(w * s), round(h * s)), interpolation=cv2.INTER_AREA)
+        with self.torch.no_grad():
+            out = self.model.infer(self.transform(np.ascontiguousarray(img)), f_px=None)
+        depth = out["depth"].float().cpu().numpy()
+        f = out.get("focallength_px")
+        hfov = math.degrees(2 * math.atan(img.shape[1] / (2 * float(f)))) if f is not None else None
+        if depth.shape != (h, w):
+            depth = cv2.resize(depth, (w, h), interpolation=cv2.INTER_LINEAR)
+        return depth.astype(np.float32), hfov
+
+
+def build_model(name, device, args):
+    if name == "moge":
+        return MoGe2(device, args.moge_tokens)
+    if name == "dp2":
+        return DepthPro2Small(device, args.dp2_max_side)
+    return DepthAnythingMetric(DA_IDS[name], device, args.da_size)
 
 
 # ----------------------------------------------------------------------------- helpers
@@ -170,11 +206,14 @@ def run_without_gt(args, yolo, models, DistanceEstimator, out_dir):
             t0 = time.perf_counter()
             maps[m], h = fn(rgb)
             times[m].append(time.perf_counter() - t0)
-            hfov = h if m == "moge" else hfov
-        est = DistanceEstimator(W, H, hfov_deg=args.hfov, cam_height_m=args.cam_height) \
+            if h and (m == "moge" or hfov is None):
+                hfov = h                                   # FOV from MoGe, else Depth Pro 2
+        use_fov = hfov if (args.auto_fov and hfov) else args.hfov
+        est = DistanceEstimator(W, H, hfov_deg=use_fov, cam_height_m=args.cam_height) \
             if DistanceEstimator else None
         img_rows = []
-        print(f"\n{path.name}" + (f"  (MoGe FOV estimate {hfov:.0f} deg)" if hfov else ""))
+        print(f"\n{path.name}" + (f"  (estimated FOV {hfov:.0f} deg)" if hfov else "")
+              + f"  geometry uses FOV {use_fov:.0f} deg")
         for b, c, s in zip(res.boxes.xyxy.cpu().tolist(), res.boxes.cls.cpu().tolist(),
                            res.boxes.conf.cpu().tolist()):
             cls = res.names[int(c)]
@@ -199,9 +238,9 @@ def run_without_gt(args, yolo, models, DistanceEstimator, out_dir):
             save_vis_nogt(out_dir / f"vis_{path.stem}.jpg", rgb, maps, img_rows)
     df = pd.DataFrame(rows)
     df.to_csv(out_dir / "estimates_no_gt.csv", index=False)
+    ref = "moge" if "moge" in df else ("dp2" if "dp2" in df else None)
     lines = ["", "NO GROUND TRUTH -> agreement between methods, not accuracy",
-             f"{'method':<12}{'n':>5}{'median ratio to MoGe':>22}{'s/img':>8}"]
-    ref = "moge" if "moge" in df else None
+             f"{'method':<12}{'n':>5}{'median ratio to ' + str(ref):>22}{'s/img':>8}"]
     for m in [*models, "ground", "pinhole", "fused"]:
         if m not in df:
             continue
@@ -245,12 +284,16 @@ def main():
     ap.add_argument("--images", required=True)
     ap.add_argument("--gt", default=None, help="ground-truth CSV; omit to just compare methods")
     ap.add_argument("--yolo", required=True)
-    ap.add_argument("--models", default="da_indoor,da_outdoor,moge")
+    ap.add_argument("--models", default="da_indoor,moge,dp2",
+                    help="any of da_indoor, da_outdoor, moge, dp2")
     ap.add_argument("--conf", type=float, default=0.25)
     ap.add_argument("--hfov", type=float, default=66.0, help="your camera's horizontal FOV (deg)")
     ap.add_argument("--cam-height", type=float, default=1.3, help="camera height above floor (m)")
+    ap.add_argument("--auto-fov", action="store_true",
+                    help="no-gt mode: geometry cues use MoGe's per-image FOV instead of --hfov")
     ap.add_argument("--da-size", type=int, default=518)
     ap.add_argument("--moge-tokens", type=int, default=None, help="e.g. 1200 for faster CPU runs")
+    ap.add_argument("--dp2-max-side", type=int, default=None, help="e.g. 768: downsize for Depth Pro 2 on CPU")
     ap.add_argument("--out", default="depth_results")
     ap.add_argument("--save-vis", action="store_true")
     args = ap.parse_args()
@@ -266,8 +309,7 @@ def main():
     models = {}
     for m in wanted:
         print(f"loading {m} ...")
-        models[m] = MoGe2(device, args.moge_tokens) if m == "moge" else \
-            DepthAnythingMetric(DA_IDS[m], device, args.da_size)
+        models[m] = build_model(m, device, args)
 
     try:
         from distance_fusion import DistanceEstimator
