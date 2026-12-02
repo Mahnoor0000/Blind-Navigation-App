@@ -49,4 +49,4 @@ scripts/*.png
 *.csv
 __pycache__/
 models/
-
+/YOLOV8n.pt
