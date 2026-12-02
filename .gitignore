@@ -46,7 +46,7 @@ scripts/*.png
 .env
 *.json
 *.safetensors
-
+*.csv
 __pycache__/
 models/
 
