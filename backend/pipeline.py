@@ -1,8 +1,9 @@
 """
 Detection + captioning pipeline used by the server.
 
-detect(frame)  -> objects found by YOLO and the hazard sentence to speak (or None)
-caption(frame) -> BLIP scene caption
+detect(frame)        -> objects found by YOLO and the hazard sentence to speak (or None)
+caption(frame)       -> BLIP scene caption
+ask(frame, question) -> BLIP-VQA answer to the user's spoken question
 
 Run this file directly to test it on the laptop webcam.
 """
@@ -15,13 +16,16 @@ import cv2
 import numpy as np
 import torch
 from PIL import Image
-from transformers import BlipForConditionalGeneration, BlipProcessor
+from transformers import BlipForConditionalGeneration, BlipForQuestionAnswering, BlipProcessor
 from ultralytics import YOLO
 
 # models/ is in the project root, one level above backend/
 MODELS_DIR = Path(__file__).resolve().parent.parent / "models"
 YOLO_PATH = str(MODELS_DIR / "yolo_26n_clean.pt")   # 21-class YOLO26n (run9)
 BLIP_PATH = str(MODELS_DIR / "blip_nav_v3")         # BLIP fine-tuned on VizWiz + Qwen captions
+# Off-the-shelf BLIP-VQA. Uses the local copy if download_vqa.py has been run, otherwise the Hub.
+_VQA_LOCAL = MODELS_DIR / "blip_vqa_base"
+VQA_PATH = str(_VQA_LOCAL) if _VQA_LOCAL.exists() else "Salesforce/blip-vqa-base"
 CONF = 0.40
 IMGSZ = 640
 
@@ -36,7 +40,9 @@ CLASS_CONF = {"dog": 0.60, "animal": 0.60}
 # much of the frame at chest height, so large dog/animal boxes are treated as person.
 CLOSE_ANIMAL_AS_PERSON = 0.12
 
-COOLDOWN_S = 4.0       # same object in the same direction is not repeated within this time
+COOLDOWN_S = 4.0       # gap between the two warnings for the same object
+MAX_REPEATS = 2        # each object is announced at most this many times, then left to the captions
+FORGET_S = 5.0         # an object unseen this long counts as gone; if it comes back it is warned about again
 MAX_ANNOUNCE = 2       # keep warnings short: at most two objects per sentence
 MIN_AREA_FRAC = 0.01   # boxes smaller than this are far away, not worth announcing
 
@@ -69,7 +75,8 @@ def _clean_caption(text: str) -> str:
 
 
 class NavPipeline:
-    def __init__(self, yolo_path=YOLO_PATH, blip_path=BLIP_PATH, load_caption=True):
+    def __init__(self, yolo_path=YOLO_PATH, blip_path=BLIP_PATH, vqa_path=VQA_PATH,
+                 load_caption=True, load_vqa=True):
         t0 = time.perf_counter()
         self.device = "cuda" if torch.cuda.is_available() else "cpu"
 
@@ -82,10 +89,17 @@ class NavPipeline:
             self.proc = BlipProcessor.from_pretrained(blip_path)
             self.blip = BlipForConditionalGeneration.from_pretrained(blip_path).to(self.device).eval()
 
+        self.vqa = self.vqa_proc = None
+        if load_vqa:
+            self.vqa_proc = BlipProcessor.from_pretrained(vqa_path)
+            self.vqa = BlipForQuestionAnswering.from_pretrained(vqa_path).to(self.device).eval()
+
         # Separate locks so a 4-5 s caption doesn't hold up detection requests.
         self._yolo_lock = threading.Lock()
         self._blip_lock = threading.Lock()
-        self._last_spoken: dict[tuple[str, str], float] = {}   # (label, direction) -> time
+        self._vqa_lock = threading.Lock()
+        # (label, direction) -> {"count", "last_spoken", "last_seen"}
+        self._announced: dict[tuple[str, str], dict] = {}
         print(f"[pipeline] models loaded on {self.device} in {time.perf_counter() - t0:.1f}s")
 
     def detect(self, frame_bgr: np.ndarray) -> dict:
@@ -122,6 +136,15 @@ class NavPipeline:
 
     def _hazard_sentence(self, objects: list) -> str | None:
         now = time.time()
+
+        # Detections flicker frame to frame, so only forget an object after FORGET_S without it.
+        self._announced = {k: v for k, v in self._announced.items()
+                           if now - v["last_seen"] < FORGET_S}
+        for o in objects:
+            entry = self._announced.get((o["label"], o["dir"]))
+            if entry:
+                entry["last_seen"] = now
+
         # Most urgent class first; for the same class, the bigger (closer) box first.
         candidates = sorted(
             (o for o in objects if o["label"] in PRIORITY and o["area"] >= MIN_AREA_FRAC),
@@ -131,10 +154,15 @@ class NavPipeline:
         phrases, seen = [], set()
         for o in candidates:
             key = (o["label"], o["dir"])
-            if key in seen or now - self._last_spoken.get(key, 0) < COOLDOWN_S:
+            entry = self._announced.get(key)
+            if key in seen or (entry and (entry["count"] >= MAX_REPEATS
+                                          or now - entry["last_spoken"] < COOLDOWN_S)):
                 continue
             seen.add(key)
-            self._last_spoken[key] = now
+            if entry is None:
+                entry = self._announced[key] = {"count": 0, "last_spoken": 0.0, "last_seen": now}
+            entry["count"] += 1
+            entry["last_spoken"] = now
             phrases.append(f"{o['label'].replace('_', ' ')} {o['dir']}")
             if len(phrases) >= MAX_ANNOUNCE:
                 break
@@ -150,6 +178,19 @@ class NavPipeline:
             out = self.blip.generate(**inputs, **BLIP_KWARGS)
             text = self.proc.decode(out[0], skip_special_tokens=True)
         return {"caption": _clean_caption(text), "ms": round((time.perf_counter() - t0) * 1000)}
+
+
+    def ask(self, frame_bgr: np.ndarray, question: str) -> dict:
+        if self.vqa is None:
+            raise RuntimeError("VQA model not loaded (load_vqa=False)")
+        t0 = time.perf_counter()
+        img = Image.fromarray(cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB))
+        with self._vqa_lock, torch.no_grad():
+            inputs = self.vqa_proc(images=img, text=question, return_tensors="pt").to(self.device)
+            out = self.vqa.generate(**inputs, max_length=20)
+            answer = self.vqa_proc.decode(out[0], skip_special_tokens=True).strip()
+        return {"question": question, "answer": _clean_caption(answer),
+                "ms": round((time.perf_counter() - t0) * 1000)}
 
 
 # Webcam test. Captioning blocks the loop here; the server runs it separately.

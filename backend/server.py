@@ -6,12 +6,13 @@ API the phone app talks to.
 GET  /health   check the phone can reach the laptop
 POST /detect   JPEG frame -> objects + hazard sentence (fast, call every ~0.8 s)
 POST /caption  JPEG frame -> scene caption (slow, call every ~5 s)
+POST /ask      JPEG frame + spoken question -> short answer (BLIP-VQA)
 """
 import time
 
 import cv2
 import numpy as np
-from fastapi import FastAPI, File, HTTPException, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 
 from pipeline import NavPipeline
 
@@ -50,4 +51,13 @@ def caption(image: UploadFile = File(...)):
     result = nav.caption(read_frame(image))
     result["total_ms"] = round((time.perf_counter() - t0) * 1000)
     print(f"/caption {result['total_ms']:>5} ms  {result['caption']}")
+    return result
+
+
+@app.post("/ask")
+def ask(image: UploadFile = File(...), question: str = Form(...)):
+    t0 = time.perf_counter()
+    result = nav.ask(read_frame(image), question)
+    result["total_ms"] = round((time.perf_counter() - t0) * 1000)
+    print(f"/ask     {result['total_ms']:>5} ms  Q: {question}  A: {result['answer']}")
     return result
