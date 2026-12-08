@@ -4,8 +4,11 @@ import android.Manifest
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.content.res.ColorStateList
 import android.graphics.Bitmap
+import android.graphics.Color
 import android.graphics.Matrix
+import android.media.AudioAttributes
 import android.os.Bundle
 import android.os.VibrationEffect
 import android.os.Vibrator
@@ -56,10 +59,34 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         private const val MAX_SIDE = 640             // frames are resized before sending; YOLO runs at 640 anyway
         private const val JPEG_QUALITY = 75
 
+        // --- speech tuning (NEW) ---
+        // A caption describing a frame older than this is dropped: the user has walked on.
+        // BLIP takes ~5-7 s on the laptop CPU, so this can't be much lower. Tune after testing.
+        private const val CAPTION_MAX_AGE_MS = 9000L
+        // After a warning, stay quiet briefly so the warning sinks in before a caption.
+        private const val CAPTION_AFTER_HAZARD_MS = 2500L
+        // Skip a caption if it shares this fraction of its content words with the last one spoken.
+        private const val CAPTION_SIMILARITY_SKIP = 0.6
+        // Warnings sound different from captions: a bit faster and higher.
+        private const val WARN_RATE = 1.15f
+        private const val WARN_PITCH = 1.1f
+        private const val NORMAL_RATE = 1.0f
+        private const val NORMAL_PITCH = 1.0f
+
         private const val UTT_HAZARD = "hazard"
         private const val UTT_CAPTION = "caption"
         private const val UTT_ASK_PROMPT = "ask_prompt"
         private const val UTT_ANSWER = "answer"
+
+        private val STOPWORDS = setOf(
+            "a", "an", "the", "of", "with", "and", "in", "on", "at", "to", "is", "are",
+            "there", "some", "it", "its", "near", "next", "front", "side", "by"
+        )
+        // BLIP filler at the start of captions, e.g. "a picture of", "an image of", "there is".
+        private val CAPTION_FILLER = Regex(
+            "^(there (is|are) )?((a|an) )?(picture|image|photo|view|close up|blurry photo) of ",
+            RegexOption.IGNORE_CASE
+        )
     }
 
     private lateinit var previewView: PreviewView
@@ -67,6 +94,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
     private lateinit var askButton: Button
     private lateinit var serverInput: EditText
     private lateinit var statusText: TextView
+    private lateinit var lastSpokenText: TextView   // NEW: shows what the app just said
 
     private lateinit var tts: TextToSpeech
     private var ttsReady = false
@@ -85,6 +113,9 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
     @Volatile private var lastDetect = 0L
     @Volatile private var lastCaption = 0L
     @Volatile private var lastError = 0L
+    @Volatile private var lastHazardAt = 0L          // NEW
+    @Volatile private var lastCaptionSpoken = ""     // NEW
+    @Volatile private var lastSpoken = ""            // NEW: for "repeat"
     // From the Ask tap until the answer has been spoken. Live warnings pause so they don't talk over it.
     @Volatile private var asking = false
     // Set once the question is recognised; the camera thread sends the next frame with it.
@@ -109,6 +140,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         askButton = findViewById(R.id.askButton)
         serverInput = findViewById(R.id.serverInput)
         statusText = findViewById(R.id.statusText)
+        lastSpokenText = findViewById(R.id.lastSpokenText)
 
         // Remember the last server address; the laptop's IP changes between networks.
         serverInput.setText(
@@ -121,6 +153,9 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         startButton.setOnClickListener {
             if (running) stopNavigation() else if (readServerUrl()) startNavigation()
         }
+        // NEW: long-press Start/Stop (or tap the text box) to hear the last thing again.
+        startButton.setOnLongClickListener { repeatLast(); true }
+        lastSpokenText.setOnClickListener { repeatLast() }
         askButton.setOnClickListener { startAsk() }
 
         // The camera stays on from launch: Ask needs it even when navigation is stopped.
@@ -134,6 +169,13 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
             return
         }
         tts.language = Locale.US
+        // NEW: mark speech as navigation guidance, so Android lowers music under it.
+        tts.setAudioAttributes(
+            AudioAttributes.Builder()
+                .setUsage(AudioAttributes.USAGE_ASSISTANCE_NAVIGATION_GUIDANCE)
+                .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                .build()
+        )
         tts.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
             override fun onStart(id: String?) {}
             override fun onDone(id: String?) = utteranceEnded(id)
@@ -177,7 +219,9 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         running = true
         lastDetect = 0L
         lastCaption = 0L
+        lastCaptionSpoken = ""
         startButton.text = getString(R.string.stop)
+        setStartButtonColor(running = true)
         serverInput.isEnabled = false
         setStatus("Starting…")
         speak("Navigation started", hazard = true)
@@ -186,9 +230,15 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
     private fun stopNavigation() {
         running = false
         startButton.text = getString(R.string.start)
+        setStartButtonColor(running = false)
         serverInput.isEnabled = true
         setStatus("Stopped")
         speak("Navigation stopped", hazard = true)
+    }
+
+    private fun setStartButtonColor(running: Boolean) {
+        startButton.backgroundTintList =
+            ColorStateList.valueOf(Color.parseColor(if (running) "#DC2626" else "#2563EB"))
     }
 
     private fun startCamera() {
@@ -236,7 +286,8 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
             }
             if (doCaption) {
                 captionBusy.set(true)
-                post("/caption", jpeg, captionBusy) { onCaption(it) }
+                // NEW: remember when the frame was taken, so stale captions can be dropped.
+                post("/caption", jpeg, captionBusy) { onCaption(it, sentAt = now) }
             }
         } catch (e: Exception) {
             Log.e(TAG, "frame failed", e)
@@ -308,10 +359,45 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         }
     }
 
-    private fun onCaption(json: JSONObject) {
+    // NEW: captions are filtered before speaking: too old, too soon after a warning,
+    // or basically the same as the last caption -> stay quiet.
+    private fun onCaption(json: JSONObject, sentAt: Long) {
         if (!running || asking) return
-        val caption = json.optString("caption")
-        if (caption.isNotBlank()) speak(caption, hazard = false)
+        val now = System.currentTimeMillis()
+        val age = now - sentAt
+        if (age > CAPTION_MAX_AGE_MS) {
+            Log.d(TAG, "caption dropped: ${age} ms old")
+            return
+        }
+        if (now - lastHazardAt < CAPTION_AFTER_HAZARD_MS) {
+            Log.d(TAG, "caption dropped: right after a warning")
+            return
+        }
+        val caption = cleanCaption(json.optString("caption"))
+        if (caption.isBlank()) return
+        if (similarity(caption, lastCaptionSpoken) >= CAPTION_SIMILARITY_SKIP) {
+            Log.d(TAG, "caption dropped: same scene as before ($caption)")
+            return
+        }
+        if (speak(caption, hazard = false)) lastCaptionSpoken = caption
+    }
+
+    private fun cleanCaption(raw: String): String {
+        var c = raw.trim().replace(Regex("\\s+"), " ")
+        c = c.replace(CAPTION_FILLER, "")
+        return c.replaceFirstChar { it.uppercaseChar() }
+    }
+
+    // Share of content words two captions have in common (Jaccard). 0 = different, 1 = same words.
+    private fun similarity(a: String, b: String): Double {
+        fun words(s: String) = s.lowercase()
+            .split(Regex("[^a-z]+"))
+            .filter { it.length > 1 && it !in STOPWORDS }
+            .toSet()
+        val wa = words(a)
+        val wb = words(b)
+        if (wa.isEmpty() || wb.isEmpty()) return 0.0
+        return wa.intersect(wb).size.toDouble() / wa.union(wb).size
     }
 
     // ---------- ask a question ----------
@@ -333,7 +419,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         }
         asking = true
         setStatus("Listening…")
-        if (ttsReady) tts.speak("Ask your question", TextToSpeech.QUEUE_FLUSH, null, UTT_ASK_PROMPT)
+        if (ttsReady) say("Ask your question", TextToSpeech.QUEUE_FLUSH, UTT_ASK_PROMPT, warning = false)
         else listenForQuestion()
     }
 
@@ -347,7 +433,8 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                 if (text.isNullOrBlank()) {
                     askFailed("Sorry, I didn't catch that")
                 } else {
-                    setStatus("Q: $text\nThinking…")
+                    setStatus("Thinking…")
+                    showSpoken("Q: $text")
                     pendingQuestion = text
                 }
             }
@@ -393,9 +480,13 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                         askFailed("Could not get an answer from the server")
                         return
                     }
-                    setStatus("Q: $question\nA: $answer")
-                    if (ttsReady) tts.speak(answer, TextToSpeech.QUEUE_FLUSH, null, UTT_ANSWER)
-                    else asking = false
+                    setStatus(if (running) "Navigating" else "Stopped")
+                    if (ttsReady) {
+                        say(answer, TextToSpeech.QUEUE_FLUSH, UTT_ANSWER, warning = false)
+                        showSpoken("Q: $question\nA: $answer")
+                    } else {
+                        asking = false
+                    }
                 }
             }
         })
@@ -407,30 +498,56 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         setStatus(message)
     }
 
-    // ---------- shared ----------
+    // ---------- speech ----------
 
     // Hazards interrupt whatever is being said; captions only play when nothing else is.
-    private fun speak(text: String, hazard: Boolean) {
-        if (!ttsReady) return
-        if (hazard) {
-            tts.speak(text, TextToSpeech.QUEUE_FLUSH, null, UTT_HAZARD)
+    // Returns true if the text was actually queued for speaking.
+    private fun speak(text: String, hazard: Boolean): Boolean {
+        if (!ttsReady) return false
+        return if (hazard) {
+            lastHazardAt = System.currentTimeMillis()
+            say(text, TextToSpeech.QUEUE_FLUSH, UTT_HAZARD, warning = true)
+            true
         } else if (!tts.isSpeaking) {
-            tts.speak(text, TextToSpeech.QUEUE_ADD, null, UTT_CAPTION)
+            say(text, TextToSpeech.QUEUE_ADD, UTT_CAPTION, warning = false)
+            true
+        } else {
+            false
         }
     }
+
+    // Single place that talks to the TTS engine. Rate/pitch are set per utterance,
+    // so warnings and captions always sound different.
+    private fun say(text: String, queueMode: Int, utteranceId: String, warning: Boolean) {
+        tts.setSpeechRate(if (warning) WARN_RATE else NORMAL_RATE)
+        tts.setPitch(if (warning) WARN_PITCH else NORMAL_PITCH)
+        tts.speak(text, queueMode, null, utteranceId)
+        lastSpoken = text
+        showSpoken(text)
+    }
+
+    private fun repeatLast() {
+        val text = lastSpoken
+        if (ttsReady && text.isNotBlank() && !asking) {
+            say(text, TextToSpeech.QUEUE_FLUSH, UTT_CAPTION, warning = false)
+        }
+    }
+
+    private fun showSpoken(text: String) = runOnUiThread { lastSpokenText.text = text }
 
     private fun serverUnreachable() {
         val now = System.currentTimeMillis()
         if (running && now - lastError > ERROR_REPEAT_MS) {
             lastError = now
             speak("Cannot reach the server", hazard = true)
-            setStatus("Server not reachable: $serverUrl")
+            setStatus("Server not reachable")
         }
     }
 
+    // NEW: double pulse for warnings, so it feels different from a phone notification.
     private fun vibrate() {
         val v = getSystemService(Vibrator::class.java) ?: return
-        v.vibrate(VibrationEffect.createOneShot(150, VibrationEffect.DEFAULT_AMPLITUDE))
+        v.vibrate(VibrationEffect.createWaveform(longArrayOf(0, 120, 80, 120), -1))
     }
 
     private fun setStatus(text: String) = runOnUiThread { statusText.text = text }

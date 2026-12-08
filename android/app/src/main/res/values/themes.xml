@@ -5,5 +5,9 @@
         <!-- <item name="colorPrimary">@color/my_light_primary</item> -->
     </style>
 
-    <style name="Theme.BlindNav" parent="Base.Theme.BlindNav" />
+    <style name="Theme.BlindNav" parent="Base.Theme.BlindNav">
+        <item name="android:statusBarColor">#0E1014</item>
+        <item name="android:navigationBarColor">#0E1014</item>
+        <item name="android:windowLightStatusBar">false</item>
+    </style>
 </resources>

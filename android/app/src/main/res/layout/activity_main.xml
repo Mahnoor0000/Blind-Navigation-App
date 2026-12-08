@@ -1,66 +1,136 @@
 <?xml version="1.0" encoding="utf-8"?>
-<FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
+<!--
+  Redesigned main screen. Keeps the same IDs your Kotlin already uses
+  (previewView, serverInput, statusText, startButton, askButton), so it should
+  drop in without code changes. One NEW optional view: lastSpokenText.
+-->
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:app="http://schemas.android.com/apk/res-auto"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
-    android:background="#000000"
-    android:fitsSystemWindows="true">
+    android:background="#0E1014"
+    android:fitsSystemWindows="true"
+    android:orientation="vertical"
+    android:paddingStart="16dp"
+    android:paddingTop="12dp"
+    android:paddingEnd="16dp"
+    android:paddingBottom="16dp">
 
-    <!-- Camera preview is only for sighted helpers and the demo; the user relies on audio. -->
-    <androidx.camera.view.PreviewView
-        android:id="@+id/previewView"
+    <!-- Header: app name + compact server field -->
+    <TextView
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:text="@string/app_name"
+        android:textColor="#FFFFFF"
+        android:textSize="22sp"
+        android:textStyle="bold" />
+
+    <EditText
+        android:id="@+id/serverInput"
         android:layout_width="match_parent"
-        android:layout_height="match_parent" />
+        android:layout_height="40dp"
+        android:layout_marginTop="8dp"
+        android:background="@drawable/bg_field"
+        android:fontFamily="monospace"
+        android:hint="@string/server_hint"
+        android:importantForAutofill="no"
+        android:inputType="textUri"
+        android:paddingStart="12dp"
+        android:paddingEnd="12dp"
+        android:singleLine="true"
+        android:textColor="#9CA3AF"
+        android:textColorHint="#6B7280"
+        android:textSize="13sp" />
 
-    <LinearLayout
+    <!-- Camera preview in a rounded card (for sighted helpers / the demo) -->
+    <com.google.android.material.card.MaterialCardView
         android:layout_width="match_parent"
-        android:layout_height="match_parent"
-        android:orientation="vertical"
-        android:padding="16dp">
+        android:layout_height="0dp"
+        android:layout_marginTop="12dp"
+        android:layout_weight="1"
+        app:cardBackgroundColor="#000000"
+        app:cardCornerRadius="20dp"
+        app:cardElevation="0dp"
+        app:strokeWidth="0dp">
 
-        <EditText
-            android:id="@+id/serverInput"
+        <FrameLayout
             android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:background="#B3000000"
-            android:hint="@string/server_hint"
-            android:inputType="textUri"
-            android:padding="12dp"
-            android:textColor="#FFFFFF"
-            android:textColorHint="#AAAAAA"
-            android:textSize="16sp" />
+            android:layout_height="match_parent">
 
-        <TextView
-            android:id="@+id/statusText"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="8dp"
-            android:background="#B3000000"
-            android:padding="12dp"
-            android:text="@string/stopped"
-            android:textColor="#FFFFFF"
-            android:textSize="18sp" />
+            <!-- "compatible" = TextureView, so the rounded corners actually clip the camera -->
+            <androidx.camera.view.PreviewView
+                android:id="@+id/previewView"
+                android:layout_width="match_parent"
+                android:layout_height="match_parent"
+                app:implementationMode="compatible"
+                app:scaleType="fillCenter" />
 
-        <!-- Two big halves (top: start/stop, bottom: ask) so they can be found without looking. -->
-        <Button
-            android:id="@+id/startButton"
-            android:layout_width="match_parent"
-            android:layout_height="0dp"
-            android:layout_marginTop="16dp"
-            android:layout_weight="1"
-            android:backgroundTint="#CC1565C0"
-            android:text="@string/start"
-            android:textColor="#FFFFFF"
-            android:textSize="48sp" />
+            <!-- Status as a pill over the preview -->
+            <TextView
+                android:id="@+id/statusText"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_gravity="top|start"
+                android:layout_margin="12dp"
+                android:background="@drawable/bg_pill"
+                android:maxLines="2"
+                android:paddingStart="12dp"
+                android:paddingTop="6dp"
+                android:paddingEnd="12dp"
+                android:paddingBottom="6dp"
+                android:text="@string/stopped"
+                android:textColor="#FFFFFF"
+                android:textSize="14sp"
+                android:textStyle="bold" />
+        </FrameLayout>
+    </com.google.android.material.card.MaterialCardView>
 
-        <Button
-            android:id="@+id/askButton"
-            android:layout_width="match_parent"
-            android:layout_height="0dp"
-            android:layout_marginTop="12dp"
-            android:layout_weight="1"
-            android:backgroundTint="#CC2E7D32"
-            android:text="@string/ask"
-            android:textColor="#FFFFFF"
-            android:textSize="48sp" />
-    </LinearLayout>
-</FrameLayout>
+    <!-- Last thing the app said (optional: set it from Kotlin whenever you speak) -->
+    <TextView
+        android:id="@+id/lastSpokenText"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="12dp"
+        android:background="@drawable/bg_field"
+        android:ellipsize="end"
+        android:maxLines="3"
+        android:minLines="2"
+        android:padding="14dp"
+        android:text="Press Start to begin"
+        android:textColor="#E5E7EB"
+        android:textSize="18sp" />
+
+    <!-- Big Start/Stop: top half of the control area, easy to find by touch -->
+    <com.google.android.material.button.MaterialButton
+        android:id="@+id/startButton"
+        android:layout_width="match_parent"
+        android:layout_height="0dp"
+        android:layout_marginTop="12dp"
+        android:layout_weight="0.85"
+        android:insetTop="0dp"
+        android:insetBottom="0dp"
+        android:text="@string/start"
+        android:textAllCaps="false"
+        android:textColor="#FFFFFF"
+        android:textSize="34sp"
+        android:textStyle="bold"
+        app:backgroundTint="#2563EB"
+        app:cornerRadius="24dp" />
+
+    <!-- Ask: bottom edge of the screen, also easy to find by touch -->
+    <com.google.android.material.button.MaterialButton
+        android:id="@+id/askButton"
+        android:layout_width="match_parent"
+        android:layout_height="0dp"
+        android:layout_marginTop="12dp"
+        android:layout_weight="0.55"
+        android:insetTop="0dp"
+        android:insetBottom="0dp"
+        android:text="@string/ask"
+        android:textAllCaps="false"
+        android:textColor="#FFFFFF"
+        android:textSize="30sp"
+        android:textStyle="bold"
+        app:backgroundTint="#0F766E"
+        app:cornerRadius="24dp" />
+</LinearLayout>
