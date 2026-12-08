@@ -15,7 +15,7 @@ from ultralytics import YOLO
 import sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from spatial import Spatial
-from fusion_engine import spatial_phrase
+from backend.fusion_engine import spatial_phrase
 
 # ---------------- settings ----------------
 IMAGE_DIR = "TEST IMAGES FOR BLIP"

@@ -7,7 +7,7 @@ import subprocess
 import cv2
 from ultralytics import YOLO
 
-from fusion_engine import FusionEngine, keep_detections, MIN_CONF, LANGUAGE
+from backend.fusion_engine import FusionEngine, keep_detections, MIN_CONF, LANGUAGE
 from caption import Captioner
 from spatial import Spatial, Tracker
 

@@ -3,7 +3,12 @@ import re
 import time
 from collections import deque, Counter
 
-from spatial import spoken_distance
+# spatial.py (depth-based distances) is optional. The server currently runs without it,
+# so a missing file must not stop the server from starting.
+try:
+    from spatial import spoken_distance
+except ImportError:
+    spoken_distance = None
 
 # Class list (YOLO26n, merged_dataset_v3, 21 classes):
 #   person, vehicle, pole, stairs, door, chair, table, shelf, bin, fire_extinguisher, obstacle,
@@ -50,8 +55,9 @@ CAPTION_CHECKS = {
     r"\b(cows?|horses?|sheep|goats?|donkeys?|buffalo(es)?)\b": {"animal"},
     r"\b(dogs?|puppy|puppies)\b": {"dog"},
 }
-# BLIP guessed the wrong direction for stairs ("leading up" on stairs going down): cut it off
-STAIR_DIRECTION = re.compile(r"\s*\b(leading|going|that lead|which lead)\s+(up|down)\b.*$")
+# BLIP guessed the wrong direction for stairs ("leading up" on stairs going down): remove just
+# those words ("stairs leading down to a door" -> "stairs to a door"), keep the rest of the caption
+STAIR_DIRECTION = re.compile(r"\s*\b(leading|going|that lead|which lead)\s+(up|down)\b")
 
 
 # ---------- spoken language ----------
@@ -76,6 +82,9 @@ DISTANCE_WORDS = {
     "ur": {"very_close": "بہت قریب", "close": "قریب", "": ""},
 }
 CAREFUL_WORD = {"en": "careful", "ur": "احتیاط کریں"}
+
+# closeness as a number, so "got closer" can be detected (NEW)
+CLOSE_LEVEL = {"": 0, "close": 1, "very_close": 2}
 
 
 def where(x_center):
@@ -129,7 +138,7 @@ def spatial_phrase(d):
             # the object goes below the picture: we only know it is closer than the bottom edge
             limit = math.ceil(d["at_most"])
             parts.append("very close" if limit <= 1 else f"within {limit} metres")
-        else:
+        elif spoken_distance is not None:
             parts.append(spoken_distance(dist, rough=d.get("rough", False)))
     ttc = d.get("ttc")
     if ttc is not None and ttc < 3 and d.get("in_path"):
@@ -169,7 +178,8 @@ def keep_detections(detections):
 class FusionEngine:
     def __init__(self, caption_interval=4.0, min_caption_gap=2.0,
                  hazard_cooldown=4.0, normal_cooldown=8.0, max_phrases=2,
-                 history=5, persist=3, lang=None, urgent_cooldown=2.0):
+                 history=5, persist=3, lang=None, urgent_cooldown=2.0,
+                 max_repeats=2, forget_s=5.0):
         self.urgent_cooldown = urgent_cooldown        # things in your path and close are repeated sooner
         self.lang = lang or LANGUAGE
         self.caption_interval = caption_interval      # ask for a caption at least this often
@@ -177,6 +187,10 @@ class FusionEngine:
         self.hazard_cooldown = hazard_cooldown        # seconds before a hazard is repeated
         self.normal_cooldown = normal_cooldown        # seconds before anything else is repeated
         self.max_phrases = max_phrases                # most things said in one go
+        # NEW: each object (label + side) is said at most max_repeats times while it stays in view.
+        # It is said again only if it gets closer, or after it has been out of view for forget_s.
+        self.max_repeats = max_repeats
+        self.forget_s = forget_s
 
         self.last_caption_time = 0.0
         self.last_caption = ""
@@ -186,10 +200,19 @@ class FusionEngine:
         self.last_phrase = {}                         # what was said for each object, to avoid repeats
         self.pending_phrases = {}
         self.pending_keys = []
+        self.pending_levels = {}                      # NEW
+        self.spoken_count = {}                        # NEW: key -> times said
+        self.spoken_level = {}                        # NEW: key -> closest level already said
+        self.key_last_seen = {}                       # NEW: key -> last time it was in view
         # an object is only announced if it was seen in `persist` of the last `history` frames.
         # a false detection usually flickers in for a single frame; a real object stays.
         self.history = deque(maxlen=history)
         self.persist = persist
+
+    def _forget(self, key):
+        for table in (self.spoken_count, self.spoken_level, self.last_spoken,
+                      self.last_phrase, self.key_last_seen):
+            table.pop(key, None)
 
     def process(self, detections, now=None):
         # detections: list of dicts {"label": "person", "conf": 0.6, "area": 0.1, "x_center": 0.5}
@@ -209,6 +232,17 @@ class FusionEngine:
         self.new_objects = len(labels - self.last_seen_labels) > 0
         self.last_seen_labels = labels
 
+        def key_of(d):
+            position = d["side"] if "side" in d else where(d["x_center"])
+            return d["label"] + "_" + position
+
+        # NEW: objects out of view for forget_s are forgotten, so they are warned about again
+        # if they come back. Detections flicker, so a short gap does not count as gone.
+        for d in usable:
+            self.key_last_seen[key_of(d)] = now
+        for key in [k for k, t in self.key_last_seen.items() if now - t > self.forget_s]:
+            self._forget(key)
+
         # with distances (spatial.py): urgent first, then in your path, hazards, nearest
         # without: hazards first, then the biggest (closest) ones
         def priority(d):
@@ -220,30 +254,40 @@ class FusionEngine:
 
         phrases = []
         keys = []
+        self.pending_levels = {}
         for d in usable:
             if len(phrases) >= self.max_phrases:
                 break
 
-            position = d["side"] if "side" in d else where(d["x_center"])
-            key = d["label"] + "_" + position
+            key = key_of(d)
             if key in keys:
                 continue
 
             phrase = (spatial_phrase(d) if "side" in d and self.lang == "en"
                       else make_phrase(d["label"], where(d["x_center"]), how_close(d["area"]), self.lang))
-            changed = self.last_phrase.get(key) != phrase
-            if "side" in d and is_urgent(d) and changed:
-                cooldown = self.urgent_cooldown       # quick repeat only if something changed
-            elif d["label"] in HAZARD_CLASSES:
-                cooldown = self.hazard_cooldown
-            else:
-                cooldown = self.normal_cooldown
-            if key in self.last_spoken and now - self.last_spoken[key] < cooldown:
-                continue
+
+            # NEW: closer than anything already said about this object -> say it now,
+            # even if it was already said twice or the cooldown has not passed.
+            level = 0 if "side" in d else CLOSE_LEVEL[how_close(d["area"])]
+            got_closer = key in self.spoken_level and level > self.spoken_level[key]
+
+            if not got_closer:
+                if self.spoken_count.get(key, 0) >= self.max_repeats:
+                    continue                          # said enough; captions take over
+                changed = self.last_phrase.get(key) != phrase
+                if "side" in d and is_urgent(d) and changed:
+                    cooldown = self.urgent_cooldown   # quick repeat only if something changed
+                elif d["label"] in HAZARD_CLASSES:
+                    cooldown = self.hazard_cooldown
+                else:
+                    cooldown = self.normal_cooldown
+                if key in self.last_spoken and now - self.last_spoken[key] < cooldown:
+                    continue
 
             phrases.append(phrase)
             keys.append(key)
             self.pending_phrases[key] = phrase
+            self.pending_levels[key] = level
 
         self.pending_keys = keys
         return phrases
@@ -254,10 +298,13 @@ class FusionEngine:
             now = time.time()
         for key in self.pending_keys:
             self.last_spoken[key] = now
+            self.spoken_count[key] = self.spoken_count.get(key, 0) + 1
+            self.spoken_level[key] = max(self.spoken_level.get(key, 0), self.pending_levels.get(key, 0))
             if key in self.pending_phrases:
                 self.last_phrase[key] = self.pending_phrases[key]
         self.pending_phrases = {}
         self.pending_keys = []
+        self.pending_levels = {}
 
     def caption_due(self, now=None):
         if now is None:
