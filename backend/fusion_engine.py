@@ -1,12 +1,19 @@
 import math
 import re
+import sys
 import time
 from collections import deque, Counter
+from pathlib import Path
 
-# spatial.py (depth-based distances) is optional. The server currently runs without it,
-# so a missing file must not stop the server from starting.
+# spatial.py (depth-based distances) lives in FYP1/scripts/, a sibling of backend/.
+# Add that folder to the import path so it can be found when the server runs from backend/.
+_SCRIPTS_DIR = Path(__file__).resolve().parent.parent / "scripts"
+if str(_SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(_SCRIPTS_DIR))
+
+# Optional: the server currently runs without depth, so a missing file must not stop it.
 try:
-    from spatial import spoken_distance
+    from spatial import spoken_distance  # type: ignore  (found via _SCRIPTS_DIR at runtime)
 except ImportError:
     spoken_distance = None
 

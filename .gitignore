@@ -50,3 +50,4 @@ scripts/*.png
 __pycache__/
 models/
 /YOLOV8n.pt
+backend/logs/
